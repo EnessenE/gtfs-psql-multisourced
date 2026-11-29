@@ -24,16 +24,28 @@ limited_primary AS (
     GROUP BY primary_stop
     ORDER BY MAX(last_updated) DESC
     LIMIT GREATEST(0, LEAST(p_limit, 20000))
+),
+-- One representative coordinate per (primary stop, stop type): the physical stop
+-- that was updated most recently. The map only needs a single point per stop;
+-- returning every related platform stop's coordinates multiplied the payload
+-- several times over.
+picked AS (
+    SELECT DISTINCT ON (ib.primary_stop, ib.stop_type)
+        ib.primary_stop,
+        ib.stop_type,
+        ib.name,
+        ib.longitude,
+        ib.latitude
+    FROM in_bounds ib
+    INNER JOIN limited_primary lp
+        ON lp.primary_stop = ib.primary_stop
+    ORDER BY ib.primary_stop, ib.stop_type, ib.last_updated DESC
 )
 SELECT
-    MAX(ib.name) AS name,
-    ib.stop_type,
-    ib.primary_stop::text AS id,
-    array_agg(ARRAY[ib.longitude, ib.latitude]) AS coordinates
-FROM in_bounds ib
-INNER JOIN limited_primary lp
-    ON lp.primary_stop = ib.primary_stop
-GROUP BY ib.primary_stop, ib.stop_type
-ORDER BY MAX(ib.last_updated) DESC;
+    p.name,
+    p.stop_type,
+    p.primary_stop::text AS id,
+    ARRAY[ARRAY[p.longitude, p.latitude]] AS coordinates
+FROM picked p
+ORDER BY p.primary_stop, p.stop_type;
 $function$
-
