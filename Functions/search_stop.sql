@@ -19,7 +19,9 @@
 --  * results are deduplicated per primary stop (one row per station),
 --    capped at 3 rows per identical stop name (so a generic word like
 --    "school" or "kerk" doesn't produce 100 indistinguishable rows), and
---    ordered by score, preferring rail (100) then bus (700) on ties.
+--    ordered by score, preferring rail (100) then bus (700) on ties;
+--  * each result also carries place/province/country from get_place_info
+--    (municipality, province/region and ISO3 country code for the flag).
 
 CREATE OR REPLACE FUNCTION public.search_stop(target text)
 RETURNS TABLE(
@@ -27,7 +29,9 @@ RETURNS TABLE(
     stop_type integer,
     id text,
     coordinates double precision[],
-    place text
+    place text,
+    province text,
+    country text
 )
 LANGUAGE 'plpgsql'
 COST 100
@@ -139,13 +143,16 @@ BEGIN
         t.stop_type,
         t.primary_stop::text AS id,
         agg.coordinates,
-        get_place(agg.coordinates[1][2], agg.coordinates[1][1]) AS place
+        gpi.place,
+        gpi.province,
+        gpi.country
     FROM top t
     JOIN LATERAL (
         SELECT ARRAY_AGG(DISTINCT f.coordinate) AS coordinates
         FROM matched f
         WHERE f.primary_stop = t.primary_stop
     ) agg ON true
+    LEFT JOIN LATERAL public.get_place_info(agg.coordinates[1][2], agg.coordinates[1][1]) gpi ON true
     ORDER BY
         t.score DESC,
         CASE WHEN t.stop_type = 100 THEN 0 WHEN t.stop_type = 700 THEN 1 ELSE 2 END,
