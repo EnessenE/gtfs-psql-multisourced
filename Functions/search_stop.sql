@@ -6,15 +6,19 @@
 --  * the query is split into words; for every query word we take
 --    word_similarity(qword, lower(stop name)) = best pg_trgm similarity of
 --    that query word against any word of the stop name;
---  * avg_sim = average over query words, max_sim = best single word match.
+--  * avg_sim = average over query words, max_sim = best single word match,
+--    strong_cov = fraction of query words with a strong (>= 0.6) match.
 --    This ranks "Paris Gare du Nord" above a stop just called "Gare" for
 --    "paris gare du nord", and "Brussels Midi Station" above "Montreux,
 --    midi" for "brussel midi";
---  * small bonuses: first stop word shares a 3+ char prefix with the first
---    query word (city-first names), and the name contains "centraal";
+--  * bonuses: city-first prefix match, name contains "centraal", and
+--    strong_cov (queries where all words match, e.g. "brussel midi", rank
+--    above stops matching only one word);
 --  * a loose trigram prefilter (GiST index on stops.name, threshold lowered
 --    to 0.1) drives one index scan per query word, keeping this fast;
---  * results are deduplicated per primary stop (one row per station) and
+--  * results are deduplicated per primary stop (one row per station),
+--    capped at 3 rows per identical stop name (so a generic word like
+--    "school" or "kerk" doesn't produce 100 indistinguishable rows), and
 --    ordered by score, preferring rail (100) then bus (700) on ties.
 
 CREATE OR REPLACE FUNCTION public.search_stop(target text)
@@ -67,13 +71,13 @@ BEGIN
             stop_type,
             coordinate,
             qwords,
-            (SELECT AVG(w) FROM unnest(qwords) AS qw,
-                 LATERAL (SELECT word_similarity(qw, lname) AS w) x
-            ) AS avg_sim,
-            (SELECT MAX(w) FROM unnest(qwords) AS qw,
-                 LATERAL (SELECT word_similarity(qw, lname) AS w) x
-            ) AS max_sim
+            AVG(w) AS avg_sim,
+            MAX(w) AS max_sim,
+            COUNT(*) FILTER (WHERE w >= 0.6)::float / cardinality(qwords) AS strong_cov
         FROM base
+        CROSS JOIN LATERAL unnest(qwords) AS qw
+        CROSS JOIN LATERAL (SELECT word_similarity(qw, lname) AS w) x
+        GROUP BY primary_stop, name, lname, stop_type, coordinate, qwords
     ),
     matched AS (
         SELECT
@@ -81,7 +85,9 @@ BEGIN
             name,
             stop_type,
             coordinate,
-            avg_sim + CASE
+            avg_sim
+            + 0.2 * strong_cov
+            + CASE
                 WHEN cardinality(array_remove(regexp_split_to_array(regexp_replace(lname, '[^a-z0-9à-ÿ]+', ' ', 'g'), ' '), '')) > 0
                      AND cardinality(qwords) > 0
                      AND length((array_remove(regexp_split_to_array(regexp_replace(lname, '[^a-z0-9à-ÿ]+', ' ', 'g'), ' '), ''))[1]) >= 4
@@ -107,23 +113,41 @@ BEGIN
                  score DESC,
                  CASE WHEN stop_type = 100 THEN 0 WHEN stop_type = 700 THEN 1 ELSE 2 END,
                  namelen
+    ),
+    ranked AS (
+        SELECT
+            b.*,
+            row_number() OVER (
+                PARTITION BY lower(b.name)
+                ORDER BY b.score DESC, b.namelen
+            ) AS name_rn
+        FROM best_per_stop b
+    ),
+    top AS (
+        SELECT *
+        FROM ranked
+        WHERE name_rn <= 3
+        ORDER BY
+            score DESC,
+            CASE WHEN stop_type = 100 THEN 0 WHEN stop_type = 700 THEN 1 ELSE 2 END,
+            namelen
+        LIMIT 100
     )
     SELECT
-        b.name,
-        b.stop_type,
-        b.primary_stop::text AS id,
+        t.name,
+        t.stop_type,
+        t.primary_stop::text AS id,
         agg.coordinates
-    FROM best_per_stop b
+    FROM top t
     JOIN LATERAL (
         SELECT ARRAY_AGG(DISTINCT f.coordinate) AS coordinates
         FROM matched f
-        WHERE f.primary_stop = b.primary_stop
+        WHERE f.primary_stop = t.primary_stop
     ) agg ON true
     ORDER BY
-        b.score DESC,
-        CASE WHEN b.stop_type = 100 THEN 0 WHEN b.stop_type = 700 THEN 1 ELSE 2 END,
-        b.namelen
-    LIMIT 100;
+        t.score DESC,
+        CASE WHEN t.stop_type = 100 THEN 0 WHEN t.stop_type = 700 THEN 1 ELSE 2 END,
+        t.namelen;
 END;
 $$;
 
