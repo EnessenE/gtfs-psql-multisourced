@@ -26,7 +26,8 @@ RETURNS TABLE(
     name text,
     stop_type integer,
     id text,
-    coordinates double precision[]
+    coordinates double precision[],
+    place text
 )
 LANGUAGE 'plpgsql'
 COST 100
@@ -137,7 +138,8 @@ BEGIN
         t.name,
         t.stop_type,
         t.primary_stop::text AS id,
-        agg.coordinates
+        agg.coordinates,
+        get_place(agg.coordinates[1][2], agg.coordinates[1][1]) AS place
     FROM top t
     JOIN LATERAL (
         SELECT ARRAY_AGG(DISTINCT f.coordinate) AS coordinates
