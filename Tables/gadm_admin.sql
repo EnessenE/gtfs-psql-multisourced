@@ -7,8 +7,10 @@
 -- (municipality/county). Loaded via Scripts/export_gadm_gpkg.py +
 -- Scripts/load_gadm.sh.
 --
--- Used by Functions/get_place.sql as the worldwide place lookup after
--- public.nl_gemeenten (which stays authoritative for the Netherlands).
+-- Used by Functions/get_place.sql as the single (and only) place lookup —
+-- there is deliberately no per-country data. GADM 4.1 is the newest release;
+-- some of its NL level-2 names are stale (merged-away gemeenten) until GADM
+-- v5 ships.
 --
 -- Refresh: re-download gadm_410-gpkg.zip and re-run the two Scripts files.
 --
