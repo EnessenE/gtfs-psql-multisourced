@@ -76,16 +76,16 @@ WHERE
 departures AS (
 SELECT
     f.*,
-    trip_updates_stop_times.arrival_time AS actual_arrival_time,
-    trip_updates_stop_times.departure_time AS actual_departure_time,
-    -- Trip Status lookup (Lazy Scalar: Runs only 100 times)
-    (SELECT tu.schedule_relationship FROM trip_updates tu WHERE tu.trip_id = f.trip_row_id AND tu.data_origin = f.data_origin LIMIT 1) AS trip_schedule_relationship,
-    trip_updates_stop_times.schedule_relationship AS stop_schedule_relationship,
-    (trip_updates_stop_times.trip_id IS NOT NULL OR position_entities.trip_id IS NOT NULL) AS real_time,
+    rt.trip_schedule_relationship,
+    CASE WHEN rt.skip_stop THEN NULL ELSE rt.arrival_time END AS actual_arrival_time,
+    CASE WHEN rt.skip_stop THEN NULL ELSE rt.departure_time END AS actual_departure_time,
+    CASE WHEN rt.skip_stop THEN 'SKIPPED' ELSE rt.stop_schedule_relationship END AS stop_schedule_relationship,
+    (rt.trip_id IS NOT NULL OR rt.trip_schedule_relationship IS NOT NULL OR position_entities.trip_id IS NOT NULL) AS real_time,
+    COALESCE(rt_move.platform_code, f.planned_platform) AS rt_actual_platform,
 
     -- starts_from: Fixed table aliases
     CASE
-        WHEN lower(trip_updates_stop_times.schedule_relationship) = 'skipped' THEN (
+        WHEN lower(COALESCE(rt.stop_schedule_relationship, '')) = 'skipped' THEN (
             SELECT next_stops.name FROM stop_times AS next_st
             JOIN stops AS next_stops ON next_st.stop_id = next_stops.id AND next_st.data_origin = next_stops.data_origin
             LEFT JOIN trip_updates_stop_times AS next_tust ON next_st.trip_id = next_tust.trip_id AND next_st.data_origin = next_tust.data_origin AND next_st.stop_id = next_tust.stop_id
@@ -99,7 +99,7 @@ SELECT
 
     -- starts_before: Fixed table aliases
     CASE
-        WHEN lower(trip_updates_stop_times.schedule_relationship) = 'skipped' THEN (
+        WHEN lower(COALESCE(rt.stop_schedule_relationship, '')) = 'skipped' THEN (
             NOT EXISTS (
                 SELECT 1 FROM stop_times AS rem_st
                 LEFT JOIN trip_updates_stop_times AS rem_tust ON rem_st.trip_id = rem_tust.trip_id AND rem_st.data_origin = rem_tust.data_origin AND rem_st.stop_id = rem_tust.stop_id
@@ -113,7 +113,7 @@ SELECT
 
     -- ends_at: Fixed table aliases and logical truncation check
     CASE
-        WHEN (trip_updates_stop_times.trip_id IS NOT NULL OR position_entities.trip_id IS NOT NULL) THEN (
+        WHEN (rt.trip_id IS NOT NULL OR position_entities.trip_id IS NOT NULL) THEN (
             SELECT final_stops.name
             FROM stop_times AS final_st
             JOIN stops AS final_stops ON final_stops.id = final_st.stop_id AND final_stops.data_origin = final_st.data_origin
@@ -121,7 +121,7 @@ SELECT
             AND final_st.stop_sequence = (
                 SELECT MAX(act_end_st.stop_sequence)
                 FROM stop_times AS act_end_st
-                LEFT JOIN trip_updates_stop_times AS act_end_tust ON act_end_st.trip_id = act_end_tust.trip_id AND act_end_st.stop_id = act_end_tust.stop_id AND act_end_st.data_origin = act_end_tust.data_origin
+                LEFT JOIN trip_updates_stop_times AS act_end_tust ON act_end_st.trip_id = act_end_tust.trip_id AND act_end_st.data_origin = act_end_tust.data_origin AND act_end_st.stop_id = act_end_tust.stop_id
                 WHERE act_end_st.trip_id = f.trip_row_id AND act_end_st.data_origin = f.data_origin
                   AND (lower(act_end_tust.schedule_relationship) IS NULL OR lower(act_end_tust.schedule_relationship) NOT IN ('skipped', 'cancelled'))
             )
@@ -131,7 +131,36 @@ SELECT
     END AS ends_at
 
 FROM filtered f
-LEFT JOIN trip_updates_stop_times ON (f.trip_row_id = trip_updates_stop_times.trip_id AND f.stop_row_id = trip_updates_stop_times.stop_id AND f.data_origin = trip_updates_stop_times.data_origin)
+-- Realtime stop update for this trip + planned stop.
+LEFT JOIN LATERAL (
+    SELECT
+        tus.trip_id,
+        tus.arrival_time,
+        tus.departure_time,
+        tus.schedule_relationship AS stop_schedule_relationship,
+        tu.schedule_relationship AS trip_schedule_relationship,
+        -- Some feeds (e.g. NS via OpenOV) mark a stop the train no longer calls at
+        -- by pushing its realtime time exactly 24h out while keeping relationship
+        -- SCHEDULED. Normalize that to SKIPPED with no actual time, unless the whole
+        -- trip is canceled (then the trip-level CANCELED wins).
+        (tus.departure_time IS NOT NULL AND tus.departure_time - f.departure_time >= interval '24 hours'
+         OR tus.arrival_time IS NOT NULL AND tus.arrival_time - f.arrival_time >= interval '24 hours')
+        AND COALESCE(tu.schedule_relationship, '') NOT ILIKE 'CANCELED' AS skip_stop
+    FROM trip_updates tu
+    LEFT JOIN trip_updates_stop_times tus ON tus.trip_id = f.trip_row_id AND tus.data_origin = f.data_origin AND tus.stop_id = f.stop_row_id
+    WHERE tu.trip_id = f.trip_row_id AND tu.data_origin = f.data_origin
+    LIMIT 1
+) rt ON true
+-- A platform change is an RT update for the same trip+sequence pointing at a
+-- different physical stop; use that stop's platform as the actual platform.
+LEFT JOIN LATERAL (
+    SELECT rt_stop.platform_code
+    FROM trip_updates_stop_times tus2
+    JOIN stops rt_stop ON rt_stop.id = tus2.stop_id AND rt_stop.data_origin = tus2.data_origin
+    WHERE tus2.trip_id = f.trip_row_id AND tus2.data_origin = f.data_origin
+      AND tus2.stop_sequence = f.stop_sequence AND tus2.stop_id <> f.stop_row_id
+    LIMIT 1
+) rt_move ON true
 LEFT JOIN position_entities ON (f.trip_row_id = position_entities.trip_id AND f.data_origin = position_entities.data_origin)
 WHERE
     -- Last planned stop of the trip: train ends here, not a departure
@@ -182,7 +211,7 @@ FROM (
   SELECT DISTINCT ON (c.data_origin, c.route_short_name, c.cluster_key, c.cluster_id)
       c.trip_id, c.arrival_time, c.departure_time, c.planned_arrival_time, c.planned_departure_time,
       c.actual_arrival_time, c.actual_departure_time, c.trip_schedule_relationship, c.stop_schedule_relationship,
-      c.stop_headsign, c.data_origin, c.headsign, c.short_name, c.planned_platform, c.actual_platform,
+      c.stop_headsign, c.data_origin, c.headsign, c.short_name, c.planned_platform, COALESCE(c.rt_actual_platform, c.planned_platform) AS actual_platform,
       c.service_id, c.route_short_name, c.route_long_name, c.operator, c.route_url, c.route_type,
       c.route_desc, c.route_color, c.route_text_color, c.stop_type, c.real_time, c.starts_from, c.starts_before, c.ends_at
   FROM clustered c
