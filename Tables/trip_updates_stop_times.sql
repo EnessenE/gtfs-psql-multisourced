@@ -22,6 +22,8 @@ CREATE TABLE
             time zone,
             departure_uncertainty int,
             schedule_relationship text,
+            -- service date of the trip update this row came from; see Tables/trip_updates.sql
+            start_date date,
             CONSTRAINT pk_trip_updates_stop_times_entities PRIMARY KEY (internal_id),
             CONSTRAINT uq_trip_updates_stop_times_entities_logical UNIQUE NULLS NOT DISTINCT (data_origin, id, trip_id, stop_id)
     );

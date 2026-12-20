@@ -14,7 +14,8 @@ CREATE TYPE trip_update_stop_time_type AS (
     departure_delay int,
     departure_time timestamp with time zone,
     departure_uncertainty int,
-    schedule_relationship text
+    schedule_relationship text,
+    start_date date
 );
 
 
@@ -41,7 +42,8 @@ BEGIN
             departure_delay,
             departure_time,
             departure_uncertainty,
-            schedule_relationship
+            schedule_relationship,
+            start_date
         )
         VALUES (
             update_item.data_origin,
@@ -56,7 +58,8 @@ BEGIN
             update_item.departure_delay,
             update_item.departure_time,
             update_item.departure_uncertainty,
-            update_item.schedule_relationship
+            update_item.schedule_relationship,
+            update_item.start_date
         )
         ON CONFLICT (id, data_origin, trip_id, stop_id) DO UPDATE
         SET

@@ -22,6 +22,9 @@ SELECT
     trips.id AS trip_row_id,
     stops.id AS stop_row_id,
     stop_times.stop_sequence AS stop_sequence,
+    -- service date of this planned departure: used to pick the realtime row that
+    -- belongs to this service day (a feed can publish the same trip for several days)
+    gsd.service_date AS service_date,
 
     -- 1. Original Time Hacks (Anchored to gsd.service_date for Midnight Support)
     (make_timestamp(EXTRACT(YEAR FROM gsd.service_date)::int, EXTRACT(MONTH FROM gsd.service_date)::int, EXTRACT(DAY FROM gsd.service_date)::int, EXTRACT(HOUR FROM stop_times.arrival_time)::int, EXTRACT(MINUTE FROM stop_times.arrival_time)::int, EXTRACT(SECOND FROM stop_times.arrival_time)) AT TIME ZONE COALESCE(agencies.timezone, 'Europe/Amsterdam') + stop_times.days_since_start_arrival * interval '1 day') AS arrival_time,
@@ -88,7 +91,7 @@ SELECT
         WHEN lower(COALESCE(rt.stop_schedule_relationship, '')) = 'skipped' THEN (
             SELECT next_stops.name FROM stop_times AS next_st
             JOIN stops AS next_stops ON next_st.stop_id = next_stops.id AND next_st.data_origin = next_stops.data_origin
-            LEFT JOIN trip_updates_stop_times AS next_tust ON next_st.trip_id = next_tust.trip_id AND next_st.data_origin = next_tust.data_origin AND next_st.stop_id = next_tust.stop_id
+            LEFT JOIN trip_updates_stop_times AS next_tust ON next_st.trip_id = next_tust.trip_id AND next_st.data_origin = next_tust.data_origin AND next_st.stop_id = next_tust.stop_id AND (next_tust.start_date IS NULL OR next_tust.start_date = f.service_date)
             WHERE next_st.trip_id = f.trip_row_id AND next_st.data_origin = f.data_origin AND next_st.stop_sequence > f.stop_sequence
             AND (lower(next_tust.schedule_relationship) IS NULL OR lower(next_tust.schedule_relationship) NOT IN ('skipped', 'cancelled'))
             AND (next_st.pickup_type != 1 OR next_st.drop_off_type != 1)
@@ -102,7 +105,7 @@ SELECT
         WHEN lower(COALESCE(rt.stop_schedule_relationship, '')) = 'skipped' THEN (
             NOT EXISTS (
                 SELECT 1 FROM stop_times AS rem_st
-                LEFT JOIN trip_updates_stop_times AS rem_tust ON rem_st.trip_id = rem_tust.trip_id AND rem_st.data_origin = rem_tust.data_origin AND rem_st.stop_id = rem_tust.stop_id
+                LEFT JOIN trip_updates_stop_times AS rem_tust ON rem_st.trip_id = rem_tust.trip_id AND rem_st.data_origin = rem_tust.data_origin AND rem_st.stop_id = rem_tust.stop_id AND (rem_tust.start_date IS NULL OR rem_tust.start_date = f.service_date)
                 WHERE rem_st.trip_id = f.trip_row_id AND rem_st.data_origin = f.data_origin AND rem_st.stop_sequence > f.stop_sequence
                 AND (lower(rem_tust.schedule_relationship) IS NULL OR lower(rem_tust.schedule_relationship) NOT IN ('skipped', 'cancelled'))
                 AND (rem_st.pickup_type != 1 OR rem_st.drop_off_type != 1)
@@ -121,7 +124,7 @@ SELECT
             AND final_st.stop_sequence = (
                 SELECT MAX(act_end_st.stop_sequence)
                 FROM stop_times AS act_end_st
-                LEFT JOIN trip_updates_stop_times AS act_end_tust ON act_end_st.trip_id = act_end_tust.trip_id AND act_end_st.data_origin = act_end_tust.data_origin AND act_end_st.stop_id = act_end_tust.stop_id
+                LEFT JOIN trip_updates_stop_times AS act_end_tust ON act_end_st.trip_id = act_end_tust.trip_id AND act_end_st.data_origin = act_end_tust.data_origin AND act_end_st.stop_id = act_end_tust.stop_id AND (act_end_tust.start_date IS NULL OR act_end_tust.start_date = f.service_date)
                 WHERE act_end_st.trip_id = f.trip_row_id AND act_end_st.data_origin = f.data_origin
                   AND (lower(act_end_tust.schedule_relationship) IS NULL OR lower(act_end_tust.schedule_relationship) NOT IN ('skipped', 'cancelled'))
             )
@@ -149,6 +152,19 @@ LEFT JOIN LATERAL (
     FROM trip_updates tu
     LEFT JOIN trip_updates_stop_times tus ON tus.trip_id = f.trip_row_id AND tus.data_origin = f.data_origin AND tus.stop_id = f.stop_row_id
     WHERE tu.trip_id = f.trip_row_id AND tu.data_origin = f.data_origin
+    -- A feed can publish the same trip once per service date (OpenOV entity ids look
+    -- like "20261220:399210348"). Pick the row for THIS service date, then the one whose
+    -- times land on this day, then the most recent one - without an ORDER BY this was an
+    -- arbitrary row, which is how a departure could inherit tomorrow's times (and get
+    -- reported as skipped by the +24h rule above).
+    ORDER BY
+        (tus.start_date IS NOT NULL AND tus.start_date = f.service_date) DESC,
+        (CASE
+            WHEN tus.arrival_time IS NULL AND tus.departure_time IS NULL THEN 0
+            WHEN ABS(EXTRACT(EPOCH FROM (COALESCE(tus.departure_time, tus.arrival_time) - f.departure_time))) <= 64800 THEN 0
+            ELSE 1
+         END) ASC,
+        COALESCE(tus.last_updated, tu.last_updated) DESC NULLS LAST
     LIMIT 1
 ) rt ON true
 -- A platform change is an RT update for the same trip+sequence pointing at a
@@ -159,6 +175,7 @@ LEFT JOIN LATERAL (
     JOIN stops rt_stop ON rt_stop.id = tus2.stop_id AND rt_stop.data_origin = tus2.data_origin
     WHERE tus2.trip_id = f.trip_row_id AND tus2.data_origin = f.data_origin
       AND tus2.stop_sequence = f.stop_sequence AND tus2.stop_id <> f.stop_row_id
+      AND (tus2.start_date IS NULL OR tus2.start_date = f.service_date)
     LIMIT 1
 ) rt_move ON true
 LEFT JOIN position_entities ON (f.trip_row_id = position_entities.trip_id AND f.data_origin = position_entities.data_origin)
