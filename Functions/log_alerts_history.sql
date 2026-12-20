@@ -74,11 +74,34 @@ BEGIN
             RETURN OLD;
         END IF;
 
-        -- UPDATE: diff the period times (this is the "end time changed" case)
+        -- UPDATE: diff the period times (this is the "end time changed" case).
+        --
+        -- Record at most one entry per field per hour. Several feeds republish a rolling
+        -- window on every poll - geops.ch moves both ends a day forward each cycle - which
+        -- is two history rows per period per poll. Now that periods survive between polls
+        -- (they follow the alert instead of being pruned every five minutes) that went from
+        -- zero rows to roughly 200k in twenty minutes, all of it the same alert restating
+        -- itself, and it also pushed almost every alert past the "more than 100 records,
+        -- keep everything" retention exemption.
+        --
+        -- The current window is always readable from alert_active_periods, so the log only
+        -- has to answer "did this alert's window move", not "how often did the feed repeat
+        -- it". A change that only shows up inside the hour is still visible on the alert
+        -- itself; a shrunk, extended or withdrawn window keeps its first entry.
         oldj := to_jsonb(OLD);
         newj := to_jsonb(NEW);
         FOREACH f IN ARRAY ARRAY['start_time', 'end_time'] LOOP
-            IF (oldj ->> f) IS DISTINCT FROM (newj ->> f) THEN
+            IF (oldj ->> f) IS DISTINCT FROM (newj ->> f)
+               AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.alerts_history h
+                    WHERE h.data_origin = NEW.data_origin
+                      AND h.alert_id = NEW.id
+                      AND h.change_type = 'period_updated'
+                      AND h.field = f
+                      AND h.changed_at > now() - interval '1 hour'
+               )
+            THEN
                 INSERT INTO public.alerts_history (alert_id, data_origin, change_type, field, old_value, new_value, snapshot)
                 VALUES (NEW.id, NEW.data_origin, 'period_updated', f, oldj ->> f, newj ->> f, newj);
             END IF;
