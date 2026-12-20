@@ -51,6 +51,7 @@ BEGIN
         related_stops.primary_stop = target_stop_id
     AND
         stops.stop_type = target_stop_type
+    AND alerts.is_deleted IS NOT TRUE
     AND now() BETWEEN alert_active_periods.start_time AND alert_active_periods.end_time
     ORDER BY 
         alerts.id, alerts.data_origin, alerts.last_updated DESC;
