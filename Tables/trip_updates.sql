@@ -12,6 +12,10 @@ CREATE TABLE trip_updates(
     vehicle_license_plate text,
     vehicle_wheelchair_accessible text,
     measurement_time timestamp with time zone,
+    -- service date this update belongs to (TripDescriptor.start_date). A feed can publish
+    -- the same trip once per service date, so (data_origin, trip_id) is not unique; readers
+    -- use this to pick the update for the service day they are showing.
+    start_date date,
     CONSTRAINT trip_updates_pkey PRIMARY KEY (data_origin, id)
 );
 

@@ -1,6 +1,25 @@
 DROP FUNCTION IF EXISTS public.get_stop_times_for_trip(uuid);
 DROP FUNCTION IF EXISTS public.get_stop_times_for_trip(uuid, date);
 
+-- One row per planned stop of the trip.
+--
+-- Realtime data is attached through a LATERAL that picks exactly ONE
+-- (trip update, stop update) pair. A feed may publish the same trip more than
+-- once: OpenOV emits one FeedEntity per service date (entity ids look like
+-- "20261220:399210348" and "20261221:399210348"), and trip_updates is keyed on
+-- (data_origin, id) - the *entity* id, not the trip. Joining trip_updates and
+-- trip_updates_stop_times straight onto the trip, as this function used to do,
+-- therefore multiplied every stop by the number of entities and turned an
+-- 11-stop trip into 44 rows (each stop once "Scheduled" and once "SKIPPED",
+-- twice over, because tomorrow's times are +24h and the +24h heuristic below
+-- reports those as skipped).
+--
+-- The pick order is:
+--   1. stop updates whose start_date is the requested service date;
+--   2. stop updates whose times land on that date - for feeds that do not send
+--      start_date at all (falls back to the old, arbitrary pick before this);
+--   3. trip updates whose start_date is the requested service date;
+--   4. most recently updated.
 CREATE OR REPLACE FUNCTION public.get_stop_times_for_trip(target uuid, target_date date DEFAULT CURRENT_DATE)
 RETURNS TABLE(
     sequence bigint,
@@ -30,6 +49,9 @@ AS $$
 WITH base AS (
     SELECT
         stop_times.stop_sequence,
+        stop_times.trip_id,
+        stop_times.data_origin,
+        stops.id AS stop_row_id,
 
         (
             SELECT primary_stop::text
@@ -50,12 +72,7 @@ WITH base AS (
             ELSE (target_date + stop_times.departure_time) AT TIME ZONE effective_timezone.time_zone
         END AS planned_departure_time,
 
-        trip_updates_stop_times.arrival_time,
-        trip_updates_stop_times.departure_time,
-        trip_updates.schedule_relationship AS trip_schedule_relationship,
-        trip_updates_stop_times.schedule_relationship AS rt_stop_schedule_relationship,
         stops.platform_code AS planned_platform,
-        rt_move.platform_code AS rt_platform,
         stop_times.stop_headsign,
         stops.latitude,
         stops.longitude,
@@ -71,21 +88,6 @@ WITH base AS (
         JOIN trips ON trips.id = stop_times.trip_id AND trips.data_origin = stop_times.data_origin
         LEFT JOIN routes ON trips.route_id = routes.id AND routes.data_origin = trips.data_origin
         LEFT JOIN agencies ON routes.agency_id = agencies.id AND routes.data_origin = agencies.data_origin
-        LEFT JOIN trip_updates ON trips.id = trip_updates.trip_id
-            AND trip_updates.data_origin = trips.data_origin
-        LEFT JOIN trip_updates_stop_times ON trips.id = trip_updates_stop_times.trip_id
-            AND trip_updates_stop_times.data_origin = trips.data_origin
-            AND trip_updates_stop_times.stop_id = stops.id
-        -- A platform change is an RT update for the same trip+sequence pointing at a
-        -- different physical stop; use that stop's platform as the actual platform.
-        LEFT JOIN LATERAL (
-            SELECT rt_stop.platform_code
-            FROM trip_updates_stop_times tus2
-            JOIN stops rt_stop ON rt_stop.id = tus2.stop_id AND rt_stop.data_origin = tus2.data_origin
-            WHERE tus2.trip_id = trips.id AND tus2.data_origin = trips.data_origin
-              AND tus2.stop_sequence = stop_times.stop_sequence AND tus2.stop_id <> stops.id
-            LIMIT 1
-        ) rt_move ON true
         CROSS JOIN LATERAL (
             SELECT COALESCE(
                 NULLIF(stops.timezone, ''),
@@ -97,6 +99,56 @@ WITH base AS (
 
     WHERE
         trips.internal_id = target
+),
+with_rt AS (
+    SELECT
+        b.*,
+        rt.trip_schedule_relationship,
+        rt.arrival_time,
+        rt.departure_time,
+        rt.stop_schedule_relationship AS rt_stop_schedule_relationship,
+        rt.platform_code AS rt_platform
+    FROM base b
+    LEFT JOIN LATERAL (
+        SELECT
+            tu.schedule_relationship AS trip_schedule_relationship,
+            tus.arrival_time,
+            tus.departure_time,
+            tus.schedule_relationship AS stop_schedule_relationship,
+            -- A platform change is an RT update for the same trip+sequence pointing at a
+            -- different physical stop; use that stop's platform as the actual platform.
+            (
+                SELECT rt_stop.platform_code
+                FROM trip_updates_stop_times tus_move
+                JOIN stops rt_stop ON rt_stop.id = tus_move.stop_id AND rt_stop.data_origin = tus_move.data_origin
+                WHERE tus_move.trip_id = tu.trip_id
+                    AND tus_move.data_origin = tu.data_origin
+                    AND tus_move.stop_sequence = b.stop_sequence
+                    AND tus_move.stop_id <> b.stop_row_id
+                    AND (tus_move.start_date IS NULL OR tus_move.start_date = target_date)
+                LIMIT 1
+            ) AS platform_code
+        FROM trip_updates tu
+        LEFT JOIN trip_updates_stop_times tus
+            ON tus.data_origin = tu.data_origin
+            AND tus.trip_id = tu.trip_id
+            AND tus.stop_id = b.stop_row_id
+            AND (tus.stop_sequence IS NULL OR b.stop_sequence IS NULL OR tus.stop_sequence = b.stop_sequence)
+        WHERE
+            tu.trip_id = b.trip_id
+            AND tu.data_origin = b.data_origin
+        ORDER BY
+            (tus.start_date IS NOT NULL AND tus.start_date = target_date) DESC,
+            (CASE
+                WHEN tus.arrival_time IS NULL AND tus.departure_time IS NULL THEN 0
+                WHEN ABS(EXTRACT(EPOCH FROM (COALESCE(tus.departure_time, tus.arrival_time)
+                        - COALESCE(b.planned_departure_time, b.planned_arrival_time)))) <= 64800 THEN 0
+                ELSE 1
+            END) ASC,
+            (tu.start_date IS NOT NULL AND tu.start_date = target_date) DESC,
+            COALESCE(tus.last_updated, tu.last_updated) DESC NULLS LAST
+        LIMIT 1
+    ) rt ON true
 )
 SELECT
     b.stop_sequence,
@@ -131,11 +183,11 @@ SELECT
     b.time_zone
 FROM (
     SELECT
-        base.*,
-        (base.departure_time IS NOT NULL AND base.departure_time - base.planned_departure_time >= interval '24 hours'
-         OR base.arrival_time IS NOT NULL AND base.arrival_time - base.planned_arrival_time >= interval '24 hours')
-        AND COALESCE(base.trip_schedule_relationship, '') NOT ILIKE 'CANCELED' AS stop_skipped
-    FROM base
+        with_rt.*,
+        (with_rt.departure_time IS NOT NULL AND with_rt.departure_time - with_rt.planned_departure_time >= interval '24 hours'
+         OR with_rt.arrival_time IS NOT NULL AND with_rt.arrival_time - with_rt.planned_arrival_time >= interval '24 hours')
+        AND COALESCE(with_rt.trip_schedule_relationship, '') NOT ILIKE 'CANCELED' AS stop_skipped
+    FROM with_rt
 ) b
 ORDER BY
     b.stop_sequence;
