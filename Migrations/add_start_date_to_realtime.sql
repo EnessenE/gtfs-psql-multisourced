@@ -26,14 +26,20 @@ ALTER TABLE public.trip_updates_stop_times
 
 -- Composite types used by the array upserts. ALTER TYPE ... ADD ATTRIBUTE has no
 -- IF NOT EXISTS, so guard manually. Attributes are appended at the end.
+--
+-- The attribute already being present raises duplicate_column (42701), not
+-- duplicate_object (42710) - a re-run on an already migrated database failed with
+-- "column "start_date" of relation "trip_update_type" already exists" until both were
+-- caught. duplicate_object stays in the list because it is what a name clash on the type
+-- itself reports.
 DO $$
 BEGIN
     ALTER TYPE public.trip_update_type ADD ATTRIBUTE start_date date;
-EXCEPTION WHEN duplicate_object THEN NULL;
+EXCEPTION WHEN duplicate_column OR duplicate_object THEN NULL;
 END $$;
 
 DO $$
 BEGIN
     ALTER TYPE public.trip_update_stop_time_type ADD ATTRIBUTE start_date date;
-EXCEPTION WHEN duplicate_object THEN NULL;
+EXCEPTION WHEN duplicate_column OR duplicate_object THEN NULL;
 END $$;
