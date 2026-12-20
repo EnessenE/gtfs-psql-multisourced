@@ -26,7 +26,10 @@ BEGIN
                 severity_level = EXCLUDED.severity_level,
                 url = EXCLUDED.url,
                 header_text = EXCLUDED.header_text,
-                description_text = EXCLUDED.description_text;
+                description_text = EXCLUDED.description_text,
+                -- The cleanup soft-deletes an alert that stops being published; publishing it
+                -- again revives the same row (one history entry) instead of creating a new one.
+                is_deleted = false;
     END LOOP;
 END
 $$;

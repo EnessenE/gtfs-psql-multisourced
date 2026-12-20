@@ -7,20 +7,35 @@ BEGIN
     DELETE FROM position_entities
     WHERE last_updated < now () - INTERVAL '5 minutes' or measurement_time < now () - INTERVAL '5 minutes';
 
-    DELETE FROM alert_entities
-    WHERE last_updated < now () - INTERVAL '5 minutes';
-
-    DELETE FROM alerts
-    WHERE last_updated < now () - INTERVAL '5 minutes';
-
     DELETE FROM trip_updates
     WHERE last_updated < now () - INTERVAL '5 minutes';
 
     DELETE FROM trip_updates_stop_times
     WHERE last_updated < now () - INTERVAL '5 minutes';
 
-    DELETE FROM alert_active_periods
-    WHERE last_updated < now () - INTERVAL '5 minutes';
+    -- Alerts are soft-deleted first and only removed much later.
+    --
+    -- Hard-deleting an alert as soon as it was five minutes old turned every transient gap
+    -- into a delete + create pair in alerts_history. A gap is easy to get: a feed's alert
+    -- transaction is one unit of work, so a single deadlock on alert_entities rolled the
+    -- whole feed back, the alerts kept their previous last_updated, they aged out here and
+    -- the next poll re-created them. That is why one alert showed "created, deleted, created,
+    -- deleted" and why whole feeds flapped together (427 OpenOV alerts at once, twice a day).
+    --
+    -- Flipping is_deleted instead keeps the row, so the next poll revives it with a single
+    -- "is_deleted: true -> false" entry, and the read functions filter is_deleted IS NOT TRUE.
+    UPDATE alerts
+    SET is_deleted = true
+    WHERE is_deleted IS NOT TRUE
+      AND last_updated < now () - INTERVAL '5 minutes';
+
+    -- Retention: 48 hours after the last publication the alert is removed for good. Its
+    -- active periods and informed entities go with it (both have ON DELETE CASCADE), so they
+    -- follow the alert instead of being pruned on their own five-minute timer - which is what
+    -- used to make periods and stop links flap as well.
+    DELETE FROM alerts
+    WHERE is_deleted
+      AND last_updated < now () - INTERVAL '48 hours';
 
     -- Alert change history (log book) retention:
     --   * alert still active (live row in alerts, not marked deleted): keep 30 days
