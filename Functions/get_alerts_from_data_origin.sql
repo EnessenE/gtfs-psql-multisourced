@@ -50,7 +50,7 @@ AS $BODY$
         ON ap.id = a.id
        AND ap.data_origin = a.data_origin
     WHERE a.data_origin = p_data_origin
-      AND a.is_deleted = false
+      AND a.is_deleted IS NOT TRUE
     GROUP BY
         a.data_origin, a.created, a.last_updated, a.id, a.is_deleted,
         a.cause, a.effect, a.url, a.header_text, a.description_text,

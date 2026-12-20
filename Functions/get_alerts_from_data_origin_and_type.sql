@@ -36,7 +36,7 @@ AS $BODY$
 	    INNER JOIN related_stops ON related_stops.related_stop = stops.internal_id
         WHERE
             public.stops.stop_type = target_stop_type 
-            AND public.alerts.is_deleted = false
+            AND public.alerts.is_deleted IS NOT TRUE
             AND public.alerts.data_origin = target_data_origin
         ORDER BY 
             alerts.last_updated DESC

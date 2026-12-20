@@ -15,5 +15,6 @@ CREATE TYPE public.trip_update_type AS
 	vehicle_label text,
 	vehicle_license_plate text,
 	vehicle_wheelchair_accessible text,
-	measurement_time timestamp with time zone
+	measurement_time timestamp with time zone,
+	start_date date
 );
