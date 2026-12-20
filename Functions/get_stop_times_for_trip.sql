@@ -20,7 +20,12 @@ DROP FUNCTION IF EXISTS public.get_stop_times_for_trip(uuid, date);
 --      start_date at all (falls back to the old, arbitrary pick before this);
 --   3. trip updates whose start_date is the requested service date;
 --   4. most recently updated.
-CREATE OR REPLACE FUNCTION public.get_stop_times_for_trip(target uuid, target_date date DEFAULT CURRENT_DATE)
+-- target_date is the *service day* (see the GTFS Schedule definition of Date): a civic date in
+-- the feed's timezone, not a UTC date. Pass NULL - or omit it - to get the service day that is
+-- currently running in the feed's timezone, which is what the API wants: CURRENT_DATE would be
+-- the database's date (UTC here) and is a day behind between midnight and 01:00 Amsterdam time,
+-- which made every stop of every trip look skipped.
+CREATE OR REPLACE FUNCTION public.get_stop_times_for_trip(target uuid, target_date date DEFAULT NULL)
 RETURNS TABLE(
     sequence bigint,
     id text,
@@ -65,11 +70,11 @@ WITH base AS (
 
         CASE
             WHEN stop_times.arrival_time IS NULL THEN NULL
-            ELSE (target_date + stop_times.arrival_time) AT TIME ZONE effective_timezone.time_zone
+            ELSE (effective_date.service_date + stop_times.arrival_time) AT TIME ZONE effective_timezone.time_zone
         END AS planned_arrival_time,
         CASE
             WHEN stop_times.departure_time IS NULL THEN NULL
-            ELSE (target_date + stop_times.departure_time) AT TIME ZONE effective_timezone.time_zone
+            ELSE (effective_date.service_date + stop_times.departure_time) AT TIME ZONE effective_timezone.time_zone
         END AS planned_departure_time,
 
         stops.platform_code AS planned_platform,
@@ -79,7 +84,8 @@ WITH base AS (
         stop_times.drop_off_type,
         stop_times.pickup_type,
         stops.stop_type,
-        effective_timezone.time_zone
+        effective_timezone.time_zone,
+        effective_date.service_date
 
     FROM
         stop_times AS stop_times
@@ -96,6 +102,14 @@ WITH base AS (
                 'UTC'
             ) AS time_zone
         ) effective_timezone
+        -- The service day to show: the caller's date when it gives one (explicit lookups), else
+        -- today in the feed's own timezone.
+        CROSS JOIN LATERAL (
+            SELECT COALESCE(
+                target_date,
+                (now() AT TIME ZONE effective_timezone.time_zone)::date
+            ) AS service_date
+        ) effective_date
 
     WHERE
         trips.internal_id = target
@@ -125,7 +139,7 @@ with_rt AS (
                     AND tus_move.data_origin = tu.data_origin
                     AND tus_move.stop_sequence = b.stop_sequence
                     AND tus_move.stop_id <> b.stop_row_id
-                    AND (tus_move.start_date IS NULL OR tus_move.start_date = target_date)
+                    AND (tus_move.start_date IS NULL OR tus_move.start_date = b.service_date)
                 LIMIT 1
             ) AS platform_code
         FROM trip_updates tu
@@ -138,14 +152,14 @@ with_rt AS (
             tu.trip_id = b.trip_id
             AND tu.data_origin = b.data_origin
         ORDER BY
-            (tus.start_date IS NOT NULL AND tus.start_date = target_date) DESC,
+            (tus.start_date IS NOT NULL AND tus.start_date = b.service_date) DESC,
             (CASE
                 WHEN tus.arrival_time IS NULL AND tus.departure_time IS NULL THEN 0
                 WHEN ABS(EXTRACT(EPOCH FROM (COALESCE(tus.departure_time, tus.arrival_time)
                         - COALESCE(b.planned_departure_time, b.planned_arrival_time)))) <= 64800 THEN 0
                 ELSE 1
             END) ASC,
-            (tu.start_date IS NOT NULL AND tu.start_date = target_date) DESC,
+            (tu.start_date IS NOT NULL AND tu.start_date = b.service_date) DESC,
             COALESCE(tus.last_updated, tu.last_updated) DESC NULLS LAST
         LIMIT 1
     ) rt ON true
