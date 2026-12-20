@@ -1,3 +1,8 @@
+-- Supplier list for the file detector. The legacy columns are still returned so an older
+-- detector image keeps working; new code reads import_status / active_import_id /
+-- last_polled_at / upstream_modified_at instead. See
+-- Migrations/supplier_import_state_model.sql.
+
 drop function if exists filedetector_get_all_suppliers();
 
 CREATE OR REPLACE FUNCTION public.filedetector_get_all_suppliers()
@@ -22,7 +27,19 @@ RETURNS TABLE (
     delay_import_by time,
     queued_import_id uuid,
     header_key text,
-    header_value text
+    header_value text,
+    import_status text,
+    active_import_id uuid,
+    import_requested_at timestamp with time zone,
+    import_started_at timestamp with time zone,
+    current_activity text,
+    last_success_at timestamp with time zone,
+    last_failure_at timestamp with time zone,
+    last_failure_reason text,
+    last_polled_at timestamp with time zone,
+    last_poll_failed_at timestamp with time zone,
+    last_poll_error text,
+    upstream_modified_at timestamp with time zone
 )
 LANGUAGE sql
 AS $$
@@ -47,7 +64,19 @@ AS $$
         delay_import_by,
         queued_import_id,
         header_key,
-        header_value
+        header_value,
+        import_status,
+        active_import_id,
+        import_requested_at,
+        import_started_at,
+        current_activity,
+        last_success_at,
+        last_failure_at,
+        last_failure_reason,
+        last_polled_at,
+        last_poll_failed_at,
+        last_poll_error,
+        upstream_modified_at
     FROM supplier_configurations
     where enabled = true
     $$;
